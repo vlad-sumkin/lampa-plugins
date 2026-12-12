@@ -768,8 +768,55 @@ function renderSVG(data, options = {}) {
     ];
     var currentApiIndex = 0;
 
-    var USER_AGENT = 'AnixartApp/10.5-26101718 (Android 9; SDK 28; x86_64; ROG ASUS AI2201_B; ru)';
+    var USER_AGENT = 'AnixartApp/11 BETA 3-26111702 (Android 9; SDK 28; x86_64; ROG ASUS AI2201_B; ru)';
     var STORAGE_AUTH = 'anixart_user_auth';
+    var STORAGE_PROXY = 'anixart_cors_proxy';
+    var SHARED_PROXY = 'adrama_cors_proxy';
+    var DEFAULT_CORS_PROXY = 'https://cors.bwa.workers.dev/';
+
+    var CorsProxy = {
+        custom: function () {
+            try {
+                if (window.Lampa && Lampa.Storage && typeof Lampa.Storage.get === 'function') {
+                    var own = String(Lampa.Storage.get(STORAGE_PROXY, '') || '').trim();
+                    if (own) return own;
+                    return String(Lampa.Storage.get(SHARED_PROXY, '') || '').trim();
+                }
+            } catch (e) {}
+            return '';
+        },
+        ownCustom: function () {
+            try {
+                if (window.Lampa && Lampa.Storage && typeof Lampa.Storage.get === 'function') {
+                    return String(Lampa.Storage.get(STORAGE_PROXY, '') || '').trim();
+                }
+            } catch (e) {}
+            return '';
+        },
+        activeBase: function () {
+            return this.custom() || DEFAULT_CORS_PROXY;
+        },
+        isPublicDefault: function () {
+            return !this.custom();
+        },
+        wrap: function (url, base) {
+            var b = (base || this.activeBase() || '').trim();
+            if (!b) return url;
+            if (b.indexOf('?') >= 0) return b + encodeURIComponent(url);
+            if (b.charAt(b.length - 1) !== '/') b += '/';
+            return b + url;
+        }
+    };
+
+    function normalizeStreamUrl(u) {
+        if (!u) return u;
+        var isHttpsPage = window.location.protocol === 'https:';
+        if (u.indexOf('//') === 0) return (isHttpsPage ? 'https:' : 'http:') + u;
+        if (!isHttpsPage && u.indexOf('https://') === 0 && (u.indexOf('solodcdn.com') >= 0 || u.indexOf('kodik-cdn.com') >= 0 || u.indexOf('libria') >= 0)) {
+            return u.replace('https://', 'http://');
+        }
+        return u;
+    }
 
     var ICONS = {
         logo: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="m10 8 6 4-6 4V8z"/></svg>',
@@ -863,6 +910,7 @@ function renderSVG(data, options = {}) {
 
     // --- API Client ---
     var Api = {
+        _useCorsProxy: false,
         getBaseUrl: function () {
             return API_ENDPOINTS[currentApiIndex] || API_ENDPOINTS[0];
         },
@@ -873,56 +921,72 @@ function renderSVG(data, options = {}) {
         request: function (path, options) {
             options = options || {};
             var self = this;
+            var method = (options.method || 'GET').toUpperCase();
             var attempts = 0;
             var maxAttempts = API_ENDPOINTS.length;
 
-            function tryFetch() {
-                var baseUrl = self.getBaseUrl();
-                var url = baseUrl + path;
+            function tryFetch(useProxy) {
+                if (useProxy && CorsProxy.isPublicDefault() && method !== 'GET') {
+                    return Promise.reject(new Error('API Anixart блокирует POST-запросы из браузера (Origin). Укажите свой CORS-прокси в настройках Anixart, используйте локальную Lampa или войдите по токену.'));
+                }
 
-                var token = Auth.token();
+                var baseUrl = self.getBaseUrl();
+                var rawUrl = baseUrl + path;
+
+                var token = (options.token !== undefined) ? options.token : Auth.token();
                 if (token) {
-                    if (url.indexOf('?') === -1) {
-                        url += '?token=' + encodeURIComponent(token);
+                    if (rawUrl.indexOf('?') === -1) {
+                        rawUrl += '?token=' + encodeURIComponent(token);
                     } else {
-                        url += '&token=' + encodeURIComponent(token);
+                        rawUrl += '&token=' + encodeURIComponent(token);
                     }
                 }
 
-                var headers = {
-                    'Accept': 'application/json'
-                };
-                if (options.v2) {
+                var reqUrl = useProxy ? CorsProxy.wrap(rawUrl) : rawUrl;
+                var headers = (useProxy && CorsProxy.isPublicDefault()) ? {} : { 'Accept': 'application/json' };
+                if (options.v2 && !(useProxy && CorsProxy.isPublicDefault())) {
                     headers['API-Version'] = 'v2';
                 }
 
                 var postData = null;
-                var contentType = undefined;
-                if (options.urlEncoded || options.form) {
-                    contentType = 'application/x-www-form-urlencoded; charset=UTF-8';
-                    postData = $.param(options.body || {});
-                } else if (options.body) {
-                    contentType = 'application/json; charset=utf-8';
-                    postData = JSON.stringify(options.body);
+                var contentType = false;
+                if (method !== 'GET') {
+                    if (options.urlEncoded || options.form) {
+                        contentType = 'application/x-www-form-urlencoded; charset=UTF-8';
+                        postData = $.param(options.body || {});
+                    } else if (options.body) {
+                        contentType = 'application/json; charset=utf-8';
+                        postData = JSON.stringify(options.body);
+                    }
                 }
 
                 return new Promise(function (resolve, reject) {
                     $.ajax({
-                        url: url,
-                        type: options.method || 'GET',
+                        url: reqUrl,
+                        type: method,
                         headers: headers,
                         data: postData,
                         contentType: contentType,
+                        processData: false,
                         dataType: 'json',
-                        timeout: 10000,
+                        timeout: 12000,
                         success: function (data) {
                             resolve(data);
                         },
                         error: function (xhr, status, error) {
+                            var st = xhr ? xhr.status : 0;
+                            if (!useProxy && (st === 0 || st === 403)) {
+                                if (method === 'GET' || !CorsProxy.isPublicDefault()) {
+                                    self._useCorsProxy = true;
+                                    return tryFetch(true).then(resolve).catch(reject);
+                                }
+                                return reject(new Error('API Anixart блокирует POST-запросы из браузера (Origin). Укажите свой CORS-прокси в настройках Anixart, используйте локальную Lampa или войдите по токену.'));
+                            }
+
                             attempts++;
                             if (attempts < maxAttempts) {
                                 self.nextEndpoint();
-                                tryFetch().then(resolve).catch(reject);
+                                tryFetch(Boolean(CorsProxy.custom() || self._useCorsProxy)).then(resolve).catch(reject);
                             } else {
                                 reject(new Error('Network error: ' + (error || status)));
                             }
@@ -931,35 +995,40 @@ function renderSVG(data, options = {}) {
                 });
             }
 
-            return tryFetch();
+            var startWithProxy = Boolean(CorsProxy.custom() || (self._useCorsProxy && method === 'GET'));
+            return tryFetch(startWithProxy);
         },
 
-        // Catalog Endpoints
+        // Catalog Endpoints (GET bypasses browser Origin/WAF restrictions)
         filter: function (body, page) {
-            return this.request('/filter/' + (page || 0), {
-                method: 'POST',
-                body: body || { sort: 0 }
-            });
+            var q = [];
+            var obj = body || { sort: 0 };
+            for (var k in obj) {
+                if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+                var v = obj[k];
+                if (v === undefined || v === null || v === '') continue;
+                if (Array.isArray(v)) {
+                    v.forEach(function (item) {
+                        q.push(encodeURIComponent(k) + '=' + encodeURIComponent(item));
+                    });
+                } else {
+                    q.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+                }
+            }
+            var qs = q.length ? ('?' + q.join('&')) : '';
+            return this.request('/filter/' + (page || 0) + qs);
         },
         discoverWatching: function (page) {
-            return this.request('/discover/watching/' + (page || 0), {
-                method: 'POST'
-            });
+            return this.request('/discover/watching/' + (page || 0));
         },
         discoverDiscussing: function () {
-            return this.request('/discover/discussing', {
-                method: 'POST'
-            });
+            return this.request('/discover/discussing');
         },
         discoverInteresting: function () {
-            return this.request('/discover/interesting', {
-                method: 'POST'
-            });
+            return this.request('/discover/interesting');
         },
         discoverRecommendations: function (page) {
-            return this.request('/discover/recommendations/' + (page || 0), {
-                method: 'POST'
-            });
+            return this.request('/discover/recommendations/' + (page || 0));
         },
 
         // Search
@@ -967,7 +1036,7 @@ function renderSVG(data, options = {}) {
             return this.request('/search/releases/' + (page || 0), {
                 method: 'POST',
                 v2: true,
-                body: { query: query }
+                body: { query: query, searchBy: 0 }
             });
         },
 
@@ -992,14 +1061,10 @@ function renderSVG(data, options = {}) {
 
         // Watch Status & History
         markWatched: function (releaseId, sourceId, position) {
-            return this.request('/episode/watch/' + releaseId + '/' + sourceId + '/' + position, {
-                method: 'POST'
-            });
+            return this.request('/episode/watch/' + releaseId + '/' + sourceId + '/' + position);
         },
         unmarkWatched: function (releaseId, sourceId, position) {
-            return this.request('/episode/unwatch/' + releaseId + '/' + sourceId + '/' + position, {
-                method: 'POST'
-            });
+            return this.request('/episode/unwatch/' + releaseId + '/' + sourceId + '/' + position);
         },
         history: function (page) {
             return this.request('/history/' + (page || 0));
@@ -1147,11 +1212,7 @@ function renderSVG(data, options = {}) {
                             if (chosen && chosen.length && chosen[0].src) {
                                 var streamUrl = _this.decryptKodikSrc(chosen[0].src);
                                 if (streamUrl) {
-                                    if (streamUrl.indexOf('//') === 0) streamUrl = 'http:' + streamUrl;
-                                    else if (streamUrl.indexOf('https://') === 0 && (streamUrl.indexOf('solodcdn.com') >= 0 || streamUrl.indexOf('kodik-cdn.com') >= 0)) {
-                                        streamUrl = streamUrl.replace('https://', 'http://');
-                                    }
-                                    resolve({ url: streamUrl, quality: '720' });
+                                    resolve({ url: normalizeStreamUrl(streamUrl), quality: '720' });
                                     return;
                                 }
                             }
@@ -1203,9 +1264,7 @@ function renderSVG(data, options = {}) {
                         var eps = (data && data.episodes) || [];
                         var ep = eps.find(function (e) { return String(e.ordinal) === String(epOrdinal); }) || eps[0];
                         if (ep && (ep.hls_1080 || ep.hls_720 || ep.hls_480)) {
-                            var stream = ep.hls_1080 || ep.hls_720 || ep.hls_480;
-                            if (stream.indexOf('//') === 0) stream = 'http:' + stream;
-                            else if (stream.indexOf('https://') === 0) stream = stream.replace('https://', 'http://');
+                            var stream = normalizeStreamUrl(ep.hls_1080 || ep.hls_720 || ep.hls_480);
                             resolve({ url: stream, quality: ep.hls_1080 ? '1080' : '720' });
                         } else {
                             _this.resolveViaAnixback(embedUrl).then(resolve).catch(reject);
@@ -1221,26 +1280,34 @@ function renderSVG(data, options = {}) {
         resolveSibnet: function (embedUrl) {
             var _this = this;
             return new Promise(function (resolve, reject) {
-                $.ajax({
-                    url: embedUrl,
-                    type: 'GET',
-                    headers: { 'Accept': 'text/html' },
-                    timeout: 10000,
-                    success: function (html) {
-                        var m = html.match(/player\.src\(\[\s*\{\s*src:\s*"(\/[^"]+)"/i) ||
-                                html.match(/src:\s*"(\/v\/[^"]+\.mp4[^"]*)"/i) ||
-                                html.match(/src:\s*"(\/[^"]+)"/i);
-                        if (m) {
-                            var videoUrl = 'http://video.sibnet.ru' + m[1];
-                            resolve({ url: videoUrl, quality: 'auto' });
-                        } else {
+                function tryFetch(useProxy) {
+                    var reqUrl = useProxy ? CorsProxy.wrap(embedUrl) : embedUrl;
+                    var headers = (useProxy && CorsProxy.isPublicDefault()) ? {} : { 'Accept': 'text/html' };
+                    $.ajax({
+                        url: reqUrl,
+                        type: 'GET',
+                        headers: headers,
+                        timeout: 10000,
+                        success: function (html) {
+                            var m = html.match(/player\.src\(\[\s*\{\s*src:\s*"(\/[^"]+)"/i) ||
+                                    html.match(/src:\s*"(\/v\/[^"]+\.mp4[^"]*)"/i) ||
+                                    html.match(/src:\s*"(\/[^"]+)"/i);
+                            if (m) {
+                                var videoUrl = (window.location.protocol === 'https:' ? 'https:' : 'http:') + '//video.sibnet.ru' + m[1];
+                                resolve({ url: videoUrl, quality: 'auto' });
+                            } else {
+                                _this.resolveViaAnixback(embedUrl).then(resolve).catch(reject);
+                            }
+                        },
+                        error: function (xhr) {
+                            if (!useProxy && xhr && xhr.status === 0) {
+                                return tryFetch(true);
+                            }
                             _this.resolveViaAnixback(embedUrl).then(resolve).catch(reject);
                         }
-                    },
-                    error: function () {
-                        _this.resolveViaAnixback(embedUrl).then(resolve).catch(reject);
-                    }
-                });
+                    });
+                }
+                tryFetch(Boolean(CorsProxy.custom()));
             });
         },
 
@@ -1255,12 +1322,7 @@ function renderSVG(data, options = {}) {
                     timeout: 15000,
                     success: function (res) {
                         if (res && res.ok && res.directUrl) {
-                            var u = res.directUrl;
-                            if (u.indexOf('//') === 0) u = 'http:' + u;
-                            else if (u.indexOf('https://') === 0 && (u.indexOf('solodcdn.com') >= 0 || u.indexOf('kodik-cdn.com') >= 0 || u.indexOf('libria') >= 0)) {
-                                u = u.replace('https://', 'http://');
-                            }
-                            resolve({ url: u, quality: res.quality || 'auto' });
+                            resolve({ url: normalizeStreamUrl(res.directUrl), quality: res.quality || 'auto' });
                         } else {
                             reject(new Error((res && res.error) || 'Не удалось получить прямую ссылку'));
                         }
@@ -1273,12 +1335,127 @@ function renderSVG(data, options = {}) {
         }
     };
 
-    // --- Authentication UI Modals ---
+    // --- Authentication UI Modals & Settings Helpers ---
+    function getAccountDescr() {
+        if (!Auth.isLogged()) return 'Вы не авторизованы';
+        var p = Auth.profile();
+        return 'Вы вошли как: ' + ((p && (p.login || p.name)) || 'Пользователь');
+    }
+
+    function getLoginBtnTitle() {
+        return Auth.isLogged() ? 'Управление аккаунтом / Выйти' : 'Войти в аккаунт (логин / QR / токен)';
+    }
+
+    function getProxyDescr() {
+        var custom = CorsProxy.ownCustom();
+        if (custom) return 'Активен: ' + custom;
+        var shared = CorsProxy.custom();
+        if (shared) return 'Общий из ADrama: ' + shared;
+        return 'По умолчанию: cors.bwa.workers.dev (каталог). Для поиска и входа на cf.lampa.mx укажите свой прокси.';
+    }
+
+    function ensureSettingDescr(item, text) {
+        if (!item || !item.length) return;
+        var descr = item.find('.settings-param__descr');
+        if (!descr.length) {
+            descr = $('<div class="settings-param__descr"></div>');
+            item.append(descr);
+        }
+        descr.text(text);
+    }
+
+    var anixartSettingsRefs = {
+        accountInfo: null,
+        loginBtn: null,
+        corsProxy: null
+    };
+
+    function refreshAnixartSettings() {
+        if (anixartSettingsRefs.accountInfo) {
+            ensureSettingDescr(anixartSettingsRefs.accountInfo, getAccountDescr());
+        }
+        if (anixartSettingsRefs.loginBtn) {
+            anixartSettingsRefs.loginBtn.find('.settings-param__name').text(getLoginBtnTitle());
+        }
+        if (anixartSettingsRefs.corsProxy) {
+            ensureSettingDescr(anixartSettingsRefs.corsProxy, getProxyDescr());
+        }
+    }
+
+    function restoreActiveController() {
+        if (!window.Lampa || !Lampa.Controller) return;
+        var active = Lampa.Controller.enabled();
+        if ($('.settings-param[data-name="anixart_login_btn"]').length || (active && active.name === 'settings_component')) {
+            Lampa.Controller.toggle('settings_component');
+        } else if (document.querySelector('.settings-main') && active && active.name === 'settings') {
+            Lampa.Controller.toggle('settings');
+        } else {
+            Lampa.Controller.toggle('content');
+        }
+    }
+
+    function promptTokenLogin(onSuccess) {
+        Lampa.Input.edit({
+            title: 'Токен Anixart',
+            value: '',
+            free: true,
+            nosave: true
+        }, function (tok) {
+            var token = String(tok || '').trim();
+            if (!token) {
+                restoreActiveController();
+                return;
+            }
+            Lampa.Noty.show('Проверка токена Anixart...');
+            Api.request('/profile/info', { token: token }).then(function (res) {
+                restoreActiveController();
+                if (res && (res.code === 401 || res.code === 403 || res.code === 1)) {
+                    Lampa.Noty.show('Токен Anixart недействителен');
+                    return;
+                }
+                var profile = (res && res.profile) ? res.profile : ((res && res.id) ? res : { login: 'Пользователь' });
+                Auth.save(token, profile);
+                refreshAnixartSettings();
+                Lampa.Noty.show('Успешный вход: ' + (profile.login || profile.name || 'Пользователь'));
+                if (onSuccess) onSuccess();
+            }).catch(function (err) {
+                restoreActiveController();
+                Lampa.Noty.show('Ошибка проверки токена: ' + err.message);
+            });
+        });
+    }
+
+    function showLoginMethodSelect(onSuccess) {
+        Lampa.Select.show({
+            title: 'Вход в аккаунт Anixart',
+            items: [
+                { title: 'Войти по логину и паролю', action: 'password' },
+                { title: 'Войти по QR-коду', action: 'qr' },
+                { title: 'Войти по токену', action: 'token' }
+            ],
+            onSelect: function (a) {
+                setTimeout(function () {
+                    if (a.action === 'password') {
+                        promptPasswordLogin(onSuccess);
+                    } else if (a.action === 'qr') {
+                        showQrLoginModal(onSuccess);
+                    } else if (a.action === 'token') {
+                        promptTokenLogin(onSuccess);
+                    }
+                }, 80);
+            },
+            onBack: function () {
+                restoreActiveController();
+            }
+        });
+    }
+
     function showQrLoginModal(onSuccess) {
         Lampa.Noty.show('Генерация сессии входа по QR-коду...');
         Api.qrCreate().then(function (res) {
             if (!res || !res.key) {
-                Lampa.Noty.show('Ошибка генерации QR-кода');
+                Lampa.Noty.show('QR-вход сейчас ограничен API Anixart — выберите вход по логину или токену');
+                showLoginMethodSelect(onSuccess);
                 return;
             }
 
@@ -1319,14 +1496,14 @@ function renderSVG(data, options = {}) {
                         onSelect: function () {
                             cleanup();
                             Lampa.Modal.close();
-                            Lampa.Controller.toggle('content');
+                            restoreActiveController();
                         }
                     }
                 ],
                 onBack: function () {
                     cleanup();
                     Lampa.Modal.close();
-                    Lampa.Controller.toggle('content');
+                    restoreActiveController();
                 }
             });
 
@@ -1360,8 +1537,9 @@ function renderSVG(data, options = {}) {
                     } else if (statusRes.status === 2 || (statusRes.profileToken && statusRes.profileToken.token)) {
                         cleanup();
                         Lampa.Modal.close();
-                        Lampa.Controller.toggle('content');
+                        restoreActiveController();
                         Auth.save(statusRes.profileToken.token, statusRes.profile);
+                        refreshAnixartSettings();
                         Lampa.Noty.show('Успешный вход: ' + ((statusRes.profile && statusRes.profile.login) || 'Пользователь'));
                         if (onSuccess) onSuccess();
                     }
@@ -1369,7 +1547,8 @@ function renderSVG(data, options = {}) {
             }, (res.poll_interval || 2) * 1000);
 
         }).catch(function (err) {
-            Lampa.Noty.show('Ошибка API QR: ' + err.message);
+            Lampa.Noty.show('QR-вход недоступен: ' + err.message);
+            showLoginMethodSelect(onSuccess);
         });
     }
 
@@ -1380,41 +1559,45 @@ function renderSVG(data, options = {}) {
             free: true,
             nosave: true
         }, function (login) {
-            if (!login) {
-                Lampa.Controller.toggle('content');
+            if (!login || !login.trim()) {
+                restoreActiveController();
                 return;
             }
-            Lampa.Input.edit({
-                title: 'Пароль',
-                value: '',
-                free: true,
-                nosave: true
-            }, function (password) {
-                if (!password) {
-                    Lampa.Controller.toggle('content');
-                    return;
-                }
-                Lampa.Noty.show('Выполняется вход...');
-                Api.signIn(login, password).then(function (res) {
-                    Lampa.Controller.toggle('content');
-                    if (res && res.code === 0 && res.profileToken && res.profileToken.token) {
-                        Auth.save(res.profileToken.token, res.profile);
-                        Lampa.Noty.show('Успешный вход: ' + (res.profile ? res.profile.login : login));
-                        if (onSuccess) onSuccess();
-                    } else {
-                        Lampa.Noty.show('Неверный логин или пароль');
+            setTimeout(function () {
+                Lampa.Input.edit({
+                    title: 'Пароль',
+                    value: '',
+                    free: true,
+                    nosave: true,
+                    password: true
+                }, function (password) {
+                    if (!password) {
+                        restoreActiveController();
+                        return;
                     }
-                }).catch(function (err) {
-                    Lampa.Controller.toggle('content');
-                    Lampa.Noty.show('Ошибка входа: ' + err.message);
+                    Lampa.Noty.show('Выполняется вход...');
+                    Api.signIn(login.trim(), password).then(function (res) {
+                        restoreActiveController();
+                        if (res && res.code === 0 && res.profileToken && res.profileToken.token) {
+                            Auth.save(res.profileToken.token, res.profile);
+                            refreshAnixartSettings();
+                            Lampa.Noty.show('Успешный вход: ' + (res.profile ? res.profile.login : login));
+                            if (onSuccess) onSuccess();
+                        } else {
+                            Lampa.Noty.show('Неверный логин или пароль');
+                        }
+                    }).catch(function (err) {
+                        restoreActiveController();
+                        Lampa.Noty.show('Ошибка входа: ' + err.message);
+                    });
                 });
-            });
+            }, 150);
         });
     }
 
     function showProfileModal(onRefresh) {
         if (!Auth.isLogged()) {
-            showQrLoginModal(onRefresh);
+            showLoginMethodSelect(onRefresh);
             return;
         }
 
@@ -1436,8 +1619,9 @@ function renderSVG(data, options = {}) {
                     name: 'Выйти из аккаунта',
                     onSelect: function () {
                         Auth.clear();
+                        refreshAnixartSettings();
                         Lampa.Modal.close();
-                        Lampa.Controller.toggle('content');
+                        restoreActiveController();
                         Lampa.Noty.show('Вы вышли из аккаунта');
                         if (onRefresh) onRefresh();
                     }
@@ -1446,13 +1630,13 @@ function renderSVG(data, options = {}) {
                     name: 'Закрыть',
                     onSelect: function () {
                         Lampa.Modal.close();
-                        Lampa.Controller.toggle('content');
+                        restoreActiveController();
                     }
                 }
             ],
             onBack: function () {
                 Lampa.Modal.close();
-                Lampa.Controller.toggle('content');
+                restoreActiveController();
             }
         });
     }
@@ -1678,7 +1862,7 @@ function renderSVG(data, options = {}) {
             // Button Bookmarks
             btnBook.on('hover:enter click', function () {
                 if (!Auth.isLogged()) {
-                    showQrLoginModal(function () {
+                    showLoginMethodSelect(function () {
                         Lampa.Noty.show('Авторизовано. Теперь можно добавить в списки');
                     });
                     return;
@@ -2297,10 +2481,7 @@ function renderSVG(data, options = {}) {
             refreshEpisodesUI();
 
             function playInPlayer(streamUrl) {
-                if (streamUrl.indexOf('//') === 0) streamUrl = 'http:' + streamUrl;
-                else if (streamUrl.indexOf('https://') === 0 && (streamUrl.indexOf('solodcdn.com') >= 0 || streamUrl.indexOf('kodik-cdn.com') >= 0 || streamUrl.indexOf('libria') >= 0)) {
-                    streamUrl = streamUrl.replace('https://', 'http://');
-                }
+                streamUrl = normalizeStreamUrl(streamUrl);
 
                 if (resumeSec > 10) {
                     timelineObj.time = resumeSec;
@@ -2741,6 +2922,7 @@ function renderSVG(data, options = {}) {
         var catalogBuilt = false;
         var searchBuilt = false;
         var bookmarksBuilt = false;
+        var bookmarksAuthState = null;
 
         var catalogPage = 0;
         var catalogLoading = false;
@@ -3138,12 +3320,13 @@ function renderSVG(data, options = {}) {
 
         // --- BOOKMARKS PANE (NATIVE LAMPA REGISTERS) ---
         function renderBookmarks(forceReload) {
-            if (bookmarksBuilt && !forceReload) return;
+            if (bookmarksBuilt && !forceReload && bookmarksAuthState === Auth.isLogged()) return;
             bookmarksBuilt = true;
+            bookmarksAuthState = Auth.isLogged();
 
             paneBookmarks.empty();
 
-            if (!Auth.isLogged()) {
+            if (!bookmarksAuthState) {
                 var notice = $(
                     '<div class="adrama-auth-notice" style="display:flex; flex-direction:column; align-items:center; padding:4em 2em; text-align:center; gap:1.2em;">' +
                         '<div class="adrama-auth-notice__icon">' + ICONS.bookmarks + '</div>' +
@@ -3151,9 +3334,10 @@ function renderSVG(data, options = {}) {
                         '<div class="adrama-auth-notice__text" style="font-size:1.15em; color:rgba(255,255,255,0.65); max-width:520px; line-height:1.4;">' +
                             'Войдите в свой аккаунт Anixart, чтобы получить доступ к своим закладкам (Смотрю, В планах, Просмотрено), избранному и истории.' +
                         '</div>' +
-                        '<div style="display:flex; gap:1em; margin-top:0.5em;">' +
+                        '<div style="display:flex; flex-wrap:wrap; justify-content:center; gap:1em; margin-top:0.5em;">' +
                             '<div class="navigation-tabs__button selector btn-qr-login" style="background:#e50914; color:#fff; font-size:1.15em; padding:0.8em 1.8em;">Войти по QR-коду</div>' +
                             '<div class="navigation-tabs__button selector btn-pwd-login" style="background:rgba(255,255,255,0.15); font-size:1.15em; padding:0.8em 1.8em;">Войти по логину</div>' +
+                            '<div class="navigation-tabs__button selector btn-tok-login" style="background:rgba(255,255,255,0.15); font-size:1.15em; padding:0.8em 1.8em;">Войти по токену</div>' +
                         '</div>' +
                     '</div>'
                 );
@@ -3172,6 +3356,15 @@ function renderSVG(data, options = {}) {
                     scroll.update($(this));
                 }).on('hover:enter', function () {
                     promptPasswordLogin(function () {
+                        renderBookmarks(true);
+                    });
+                });
+
+                notice.find('.btn-tok-login').on('hover:focus', function () {
+                    last = this;
+                    scroll.update($(this));
+                }).on('hover:enter', function () {
+                    promptTokenLogin(function () {
                         renderBookmarks(true);
                     });
                 });
@@ -3892,7 +4085,12 @@ function renderSVG(data, options = {}) {
                 param: { name: 'anixart_account_info', type: 'title' },
                 field: {
                     name: 'Учетная запись Anixart',
-                    description: Auth.isLogged() ? ('Вы вошли как: ' + ((Auth.profile() && (Auth.profile().login || Auth.profile().name)) || 'Пользователь')) : 'Вы не авторизованы'
+                    description: getAccountDescr()
+                },
+                onRender: function (item) {
+                    item.attr('data-name', 'anixart_account_info');
+                    anixartSettingsRefs.accountInfo = item;
+                    ensureSettingDescr(item, getAccountDescr());
                 }
             });
 
@@ -3900,15 +4098,50 @@ function renderSVG(data, options = {}) {
                 component: 'anixart_settings',
                 param: { name: 'anixart_login_btn', type: 'button' },
                 field: {
-                    name: Auth.isLogged() ? 'Управление аккаунтом / Выйти' : 'Войти в аккаунт (QR / пароль)'
+                    name: getLoginBtnTitle()
                 },
                 onRender: function (item) {
+                    anixartSettingsRefs.loginBtn = item;
+                    item.find('.settings-param__name').text(getLoginBtnTitle());
+
                     item.on('hover:enter', function () {
                         if (Auth.isLogged()) {
                             showProfileModal();
                         } else {
-                            showQrLoginModal();
+                            showLoginMethodSelect();
                         }
+                    });
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'anixart_settings',
+                param: { name: 'anixart_cors_proxy', type: 'button' },
+                field: {
+                    name: 'CORS-прокси (для веб-версии и поиска)',
+                    description: getProxyDescr()
+                },
+                onRender: function (item) {
+                    anixartSettingsRefs.corsProxy = item;
+                    ensureSettingDescr(item, getProxyDescr());
+
+                    item.on('hover:enter', function () {
+                        Lampa.Input.edit({
+                            title: 'URL CORS-прокси Anixart (пусто = авто)',
+                            value: CorsProxy.ownCustom(),
+                            free: true,
+                            nosave: true
+                        }, function (val) {
+                            var clean = String(val || '').trim();
+                            if (clean && clean.indexOf('http://') !== 0 && clean.indexOf('https://') !== 0) {
+                                clean = 'https://' + clean;
+                            }
+                            Lampa.Storage.set(STORAGE_PROXY, clean);
+                            Api._useCorsProxy = false;
+                            refreshAnixartSettings();
+                            restoreActiveController();
+                            Lampa.Noty.show(clean ? ('CORS-прокси сохранен: ' + clean) : 'Используется авто CORS-прокси');
+                        });
                     });
                 }
             });
