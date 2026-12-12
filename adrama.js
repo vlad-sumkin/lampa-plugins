@@ -10,6 +10,8 @@
 
     var API_BASE = 'https://web.adrama.tv/api';
     var STORAGE_AUTH = 'adrama_user_auth';
+    var STORAGE_PROXY = 'adrama_cors_proxy';
+    var DEFAULT_CORS_PROXY = 'https://cors.bwa.workers.dev/';
 
     // SVG Icons
     var ICONS = {
@@ -37,6 +39,56 @@
         }
     };
 
+
+    // Helper: format string or field-map API errors without [object Object]
+    function formatApiError(err) {
+        if (!err) return '';
+        if (typeof err === 'string') return err.trim();
+        if (Array.isArray(err)) {
+            return err.map(formatApiError).filter(Boolean).join('; ');
+        }
+        if (typeof err === 'object') {
+            if (typeof err.message === 'string' && err.message.trim()) return err.message.trim();
+            var parts = [];
+            for (var key in err) {
+                if (!Object.prototype.hasOwnProperty.call(err, key)) continue;
+                var val = formatApiError(err[key]);
+                if (val) parts.push(val);
+            }
+            return parts.join('; ');
+        }
+        return String(err);
+    }
+
+    // Helper: CORS proxy resolution for third-party web origins (e.g. cf.lampa.mx)
+    var CorsProxy = {
+        custom: function () {
+            try {
+                if (window.Lampa && Lampa.Storage && typeof Lampa.Storage.get === 'function') {
+                    return String(Lampa.Storage.get(STORAGE_PROXY, '') || '').trim();
+                }
+            } catch (e) {}
+            return '';
+        },
+        activeBase: function () {
+            return this.custom() || DEFAULT_CORS_PROXY;
+        },
+        isPublicDefault: function () {
+            return !this.custom();
+        },
+        wrap: function (url, base) {
+            var b = (base || this.activeBase() || '').trim();
+            if (!b) return url;
+            if (b.indexOf('?') >= 0) return b + encodeURIComponent(url);
+            if (b.charAt(b.length - 1) !== '/') b += '/';
+            return b + url;
+        },
+        canUseCredentials: function () {
+            var proto = window.location.protocol;
+            var host = window.location.hostname;
+            return proto === 'file:' || host === '127.0.0.1' || host === 'localhost';
+        }
+    };
 
     // Helper: validate JWT token expiration safely
     function isTokenExpired(token) {
@@ -115,12 +167,14 @@
     var Api = {
         _refreshPromise: null,
         _ensurePromise: null,
+        _useCorsProxy: false,
 
         isPublic: function (path) {
             var p = path.toLowerCase();
             return p === 'home' ||
                    p.indexOf('releases') === 0 ||
                    p.indexOf('episodes') === 0 ||
+                   p.indexOf('comments/') === 0 ||
                    p.indexOf('auth/') === 0;
         },
 
@@ -183,37 +237,21 @@
             var rf = Auth.refreshToken();
             var body = rf ? { refresh_token: rf } : {};
 
-            this._refreshPromise = new Promise(function (resolve, reject) {
-                $.ajax({
-                    url: API_BASE + '/auth/refresh',
-                    type: 'POST',
-                    headers: {
-                        'Accept': 'application/json',
-                        'Content-Type': 'application/json',
-                        'X-Platform': 'web',
-                        'X-Locale': 'ru'
-                    },
-                    xhrFields: { withCredentials: true },
-                    data: JSON.stringify(body),
-                    timeout: 10000,
-                    success: function (res) {
-                        _this._refreshPromise = null;
-                        if (typeof res === 'string') {
-                            try { res = JSON.parse(res); } catch (e) {}
-                        }
-                        var data = (res && res.data !== undefined) ? res.data : res;
-                        if (data && data.access_token) {
-                            Auth.save(data.access_token, data.profile || Auth.user(), data.refresh_token || rf);
-                            resolve(data.access_token);
-                        } else {
-                            reject(new Error('Refresh failed'));
-                        }
-                    },
-                    error: function () {
-                        _this._refreshPromise = null;
-                        reject(new Error('Refresh failed'));
-                    }
-                });
+            this._refreshPromise = this.request('auth/refresh', {
+                method: 'POST',
+                body: body,
+                skipAuth: true,
+                timeout: 10000
+            }).then(function (data) {
+                _this._refreshPromise = null;
+                if (data && data.access_token) {
+                    Auth.save(data.access_token, data.profile || Auth.user(), data.refresh_token || rf);
+                    return data.access_token;
+                }
+                throw new Error('Refresh failed');
+            }).catch(function () {
+                _this._refreshPromise = null;
+                throw new Error('Refresh failed');
             });
 
             return this._refreshPromise;
@@ -229,7 +267,7 @@
             var ensurePromise = (!options.skipAuth && Auth.isLogged()) ? _this.ensureToken() : Promise.resolve('');
 
             return ensurePromise.then(function (validToken) {
-                var url = path.indexOf('http') === 0 ? path : (API_BASE + '/' + path.replace(/^\//, ''));
+                var rawUrl = path.indexOf('http') === 0 ? path : (API_BASE + '/' + path.replace(/^\//, ''));
                 if (options.query) {
                     var pairs = [];
                     for (var key in options.query) {
@@ -238,110 +276,132 @@
                             pairs.push(encodeURIComponent(key) + '=' + encodeURIComponent(val));
                         }
                     }
-                    if (pairs.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + pairs.join('&');
+                    if (pairs.length) rawUrl += (rawUrl.indexOf('?') >= 0 ? '&' : '?') + pairs.join('&');
                 }
 
-                var headers = {
-                    'Accept': 'application/json',
-                    'X-Platform': 'web',
-                    'X-Locale': 'ru'
-                };
-                if (options.body && !(options.body instanceof FormData)) {
-                    headers['Content-Type'] = 'application/json';
-                }
-
+                var method = (options.method || 'GET').toUpperCase();
                 var token = validToken || Auth.token();
                 if (token && isTokenExpired(token)) {
                     token = '';
                 }
-                if (token && !options.skipAuth) {
-                    headers['Authorization'] = 'Bearer ' + token;
+                var needsAuth = Boolean(token && !options.skipAuth);
+
+                function buildHeaders(useProxy) {
+                    if (useProxy && CorsProxy.isPublicDefault()) {
+                        // Built-in public worker only forwards simple CORS GET requests reliably
+                        return {};
+                    }
+                    var h = { 'Accept': 'application/json' };
+                    if (!useProxy) {
+                        h['X-Platform'] = 'web';
+                        h['X-Locale'] = 'ru';
+                    }
+                    if (options.body && !(options.body instanceof FormData)) {
+                        h['Content-Type'] = 'application/json';
+                    }
+                    if (needsAuth) {
+                        h['Authorization'] = 'Bearer ' + token;
+                    }
+                    return h;
                 }
 
-                return new Promise(function (resolve, reject) {
-                    $.ajax({
-                        url: url,
-                        type: options.method || 'GET',
+                function retryPublicOrAuth(errMsg, resolve, reject) {
+                    var creds = Auth.credentials();
+                    if (creds) {
+                        return _this.signin(creds.email, creds.password).then(function (sRes) {
+                            if (sRes && sRes.access_token) {
+                                Auth.save(sRes.access_token, sRes.profile || sRes.user, sRes.refresh_token, creds.email, creds.password);
+                                return _this.request(path, options, true).then(resolve).catch(reject);
+                            }
+                            if (_this.isPublic(path)) {
+                                return _this.request(path, Object.assign({}, options, { skipAuth: true }), true).then(resolve).catch(reject);
+                            }
+                            return reject(new Error(errMsg));
+                        }).catch(function () {
+                            if (_this.isPublic(path)) {
+                                return _this.request(path, Object.assign({}, options, { skipAuth: true }), true).then(resolve).catch(reject);
+                            }
+                            return reject(new Error(errMsg));
+                        });
+                    }
+                    if (_this.isPublic(path)) {
+                        var opts = Object.assign({}, options, { skipAuth: true });
+                        return _this.request(path, opts, true).then(resolve).catch(reject);
+                    }
+                    return reject(new Error(errMsg));
+                }
+
+                function sendAjax(useProxy) {
+                    if (useProxy && CorsProxy.isPublicDefault() && (method !== 'GET' || (needsAuth && !_this.isPublic(path)))) {
+                        return Promise.reject(new Error('Для входа и закладок в веб-версии укажите свой CORS-прокси в настройках ADrama (или используйте приложение Lampa / ТВ)'));
+                    }
+
+                    var headers = buildHeaders(useProxy);
+                    var reqUrl = useProxy ? CorsProxy.wrap(rawUrl) : rawUrl;
+                    var ajaxCfg = {
+                        url: reqUrl,
+                        type: method,
                         headers: headers,
-                        xhrFields: { withCredentials: true },
                         data: options.body ? (options.body instanceof FormData ? options.body : JSON.stringify(options.body)) : null,
                         contentType: options.body instanceof FormData ? false : (headers['Content-Type'] || false),
                         processData: false,
-                        timeout: options.timeout || 25000,
-                        success: function (res) {
+                        timeout: options.timeout || 25000
+                    };
+                    if (!useProxy && CorsProxy.canUseCredentials()) {
+                        ajaxCfg.xhrFields = { withCredentials: true };
+                    }
+
+                    return new Promise(function (resolve, reject) {
+                        ajaxCfg.success = function (res) {
                             if (typeof res === 'string') {
-                                try { res = JSON.parse(res); } catch (e) {}
+                                try {
+                                    res = JSON.parse(res);
+                                } catch (e) {
+                                    if (/<html|<br\s*\/?>|Fatal error/i.test(res)) {
+                                        return reject(new Error('CORS-прокси вернул некорректный ответ'));
+                                    }
+                                }
                             }
                             if (res && res.success === false) {
-                                var errMsg = (res.error || '').toString();
+                                var errMsg = formatApiError(res.error);
                                 if (!isRetry && !isAuthPath && (res.status === 401 || errMsg.toLowerCase().indexOf('token') >= 0)) {
-                                    var creds = Auth.credentials();
-                                    if (creds) {
-                                        return _this.signin(creds.email, creds.password).then(function (sRes) {
-                                            if (sRes && sRes.access_token) {
-                                                Auth.save(sRes.access_token, sRes.profile || sRes.user, sRes.refresh_token, creds.email, creds.password);
-                                                return _this.request(path, options, true).then(resolve).catch(reject);
-                                            }
-                                            if (_this.isPublic(path)) {
-                                                return _this.request(path, Object.assign({}, options, { skipAuth: true }), true).then(resolve).catch(reject);
-                                            }
-                                            return reject(new Error(errMsg || 'Ошибка авторизации'));
-                                        }).catch(function () {
-                                            if (_this.isPublic(path)) {
-                                                return _this.request(path, Object.assign({}, options, { skipAuth: true }), true).then(resolve).catch(reject);
-                                            }
-                                            return reject(new Error(errMsg || 'Ошибка авторизации'));
-                                        });
-                                    }
-                                    if (_this.isPublic(path)) {
-                                        var opts = Object.assign({}, options, { skipAuth: true });
-                                        return _this.request(path, opts, true).then(resolve).catch(reject);
-                                    }
+                                    return retryPublicOrAuth(errMsg || 'Ошибка авторизации', resolve, reject);
                                 }
                                 return reject(new Error(errMsg || 'Ошибка API ADrama'));
                             }
                             resolve(res && res.data !== undefined ? res.data : res);
-                        },
-                        error: function (xhr) {
+                        };
+
+                        ajaxCfg.error = function (xhr) {
+                            if (!useProxy && xhr.status === 0) {
+                                _this._useCorsProxy = true;
+                                return sendAjax(true).then(resolve, reject);
+                            }
+
                             var msg = 'Ошибка сети (' + xhr.status + ')';
                             var isAuthErr = xhr.status === 401 || xhr.status === 403;
                             try {
                                 var json = JSON.parse(xhr.responseText);
                                 if (json && json.error) {
-                                    msg = json.error;
-                                    if (typeof msg === 'string' && msg.toLowerCase().indexOf('token') >= 0) isAuthErr = true;
+                                    var parsedErr = formatApiError(json.error);
+                                    if (parsedErr) msg = parsedErr;
+                                    if (msg.toLowerCase().indexOf('token') >= 0) isAuthErr = true;
                                 }
                             } catch (e) {}
 
                             if (!isRetry && !isAuthPath && isAuthErr) {
-                                var creds = Auth.credentials();
-                                if (creds) {
-                                    return _this.signin(creds.email, creds.password).then(function (sRes) {
-                                        if (sRes && sRes.access_token) {
-                                            Auth.save(sRes.access_token, sRes.profile || sRes.user, sRes.refresh_token, creds.email, creds.password);
-                                            return _this.request(path, options, true).then(resolve).catch(reject);
-                                        }
-                                        if (_this.isPublic(path)) {
-                                            return _this.request(path, Object.assign({}, options, { skipAuth: true }), true).then(resolve).catch(reject);
-                                        }
-                                        return reject(new Error(msg));
-                                    }).catch(function () {
-                                        if (_this.isPublic(path)) {
-                                            return _this.request(path, Object.assign({}, options, { skipAuth: true }), true).then(resolve).catch(reject);
-                                        }
-                                        return reject(new Error(msg));
-                                    });
-                                }
-                                if (_this.isPublic(path)) {
-                                    var opts = Object.assign({}, options, { skipAuth: true });
-                                    return _this.request(path, opts, true).then(resolve).catch(reject);
-                                }
+                                return retryPublicOrAuth(msg, resolve, reject);
                             }
 
                             reject(new Error(msg));
-                        }
+                        };
+
+                        $.ajax(ajaxCfg);
                     });
-                });
+                }
+
+                var startWithProxy = Boolean(CorsProxy.custom() || _this._useCorsProxy);
+                return sendAjax(startWithProxy);
             });
         },
 
@@ -497,7 +557,7 @@
                     if (cardElem) $(cardElem).addClass('card--loaded loaded');
                 }
             }
-            if ('fetch' in window && this._cache) {
+            if ('fetch' in window && this._cache && window.location.protocol === 'file:') {
                 fetch(url).then(function (resp) {
                     if (resp && resp.ok) {
                         if (_this._cache) _this._cache.put(url, resp.clone());
@@ -542,52 +602,72 @@
             }
         },
 
-        resolveKodik: function (embedUrl) {
+        _ajaxHtml: function (targetUrl, useProxy) {
             var _this = this;
-            return new Promise(function (resolve, reject) {
-                var hostname = 'kodikplayer.com';
-                var hostMatch = embedUrl.match(/^https?:\/\/([^\/]+)/);
-                if (hostMatch) hostname = hostMatch[1];
+            var reqUrl = useProxy ? CorsProxy.wrap(targetUrl) : targetUrl;
+            var headers = (useProxy && CorsProxy.isPublicDefault()) ? {} : { 'Accept': 'text/html' };
 
+            return new Promise(function (resolve, reject) {
                 $.ajax({
-                    url: embedUrl,
+                    url: reqUrl,
                     type: 'GET',
-                    headers: { 'Accept': 'text/html' },
+                    headers: headers,
                     timeout: 12000,
                     success: function (html) {
-                        var typeMatch = /var\s+type\s*=\s*["']([^"']+)["']/.exec(html);
-                        var videoIdMatch = /var\s+videoId\s*=\s*["']([^"']+)["']/.exec(html);
-                        var urlParamsMatch = /var\s+urlParams\s*=\s*'(\{.+?\})'/.exec(html) || /var\s+urlParams\s*=\s*"(\{.+?\})"/.exec(html);
-                        var hashMatch = /\/(?:seria|video|film)\/\d+\/([a-zA-Z0-9]+)/.exec(embedUrl);
-
-                        if (!typeMatch || !videoIdMatch || !urlParamsMatch || !hashMatch) {
-                            return reject(new Error('Не удалось получить параметры Kodik'));
+                        resolve(html);
+                    },
+                    error: function (xhr, st, err) {
+                        if (!useProxy && xhr && xhr.status === 0) {
+                            return _this._ajaxHtml(targetUrl, true).then(resolve, reject);
                         }
+                        reject(new Error(err || 'Ошибка загрузки плеера'));
+                    }
+                });
+            });
+        },
 
-                        var params;
-                        try {
-                            params = JSON.parse(urlParamsMatch[1]);
-                        } catch (e) {
-                            return reject(new Error('Ошибка разбора параметров Kodik'));
-                        }
+        resolveKodik: function (embedUrl) {
+            var _this = this;
+            var hostname = 'kodikplayer.com';
+            var hostMatch = embedUrl.match(/^https?:\/\/([^\/]+)/);
+            if (hostMatch) hostname = hostMatch[1];
 
-                        var postData = {
-                            d: params.d || '',
-                            d_sign: params.d_sign || '',
-                            pd: params.pd || '',
-                            pd_sign: params.pd_sign || '',
-                            ref: decodeURIComponent(params.ref || ''),
-                            ref_sign: params.ref_sign || '',
-                            bad_user: 'false',
-                            type: typeMatch[1],
-                            hash: hashMatch[1],
-                            id: videoIdMatch[1]
-                        };
+            return _this._ajaxHtml(embedUrl, Boolean(CorsProxy.custom())).then(function (html) {
+                return new Promise(function (resolve, reject) {
+                    var typeMatch = /var\s+type\s*=\s*["']([^"']+)["']/.exec(html);
+                    var videoIdMatch = /var\s+videoId\s*=\s*["']([^"']+)["']/.exec(html);
+                    var urlParamsMatch = /var\s+urlParams\s*=\s*'(\{.+?\})'/.exec(html) || /var\s+urlParams\s*=\s*"(\{.+?\})"/.exec(html);
+                    var hashMatch = /\/(?:seria|video|film)\/\d+\/([a-zA-Z0-9]+)/.exec(embedUrl);
 
-                        var ftorUrl = 'https://' + hostname + '/ftor';
+                    if (!typeMatch || !videoIdMatch || !urlParamsMatch || !hashMatch) {
+                        return reject(new Error('Не удалось получить параметры Kodik'));
+                    }
 
+                    var params;
+                    try {
+                        params = JSON.parse(urlParamsMatch[1]);
+                    } catch (e) {
+                        return reject(new Error('Ошибка разбора параметров Kodik'));
+                    }
+
+                    var postData = {
+                        d: params.d || '',
+                        d_sign: params.d_sign || '',
+                        pd: params.pd || '',
+                        pd_sign: params.pd_sign || '',
+                        ref: decodeURIComponent(params.ref || ''),
+                        ref_sign: params.ref_sign || '',
+                        bad_user: 'false',
+                        type: typeMatch[1],
+                        hash: hashMatch[1],
+                        id: videoIdMatch[1]
+                    };
+
+                    var ftorUrl = 'https://' + hostname + '/ftor';
+
+                    function sendFtor(useProxy) {
                         $.ajax({
-                            url: ftorUrl,
+                            url: useProxy ? CorsProxy.wrap(ftorUrl) : ftorUrl,
                             type: 'POST',
                             data: postData,
                             dataType: 'json',
@@ -604,7 +684,7 @@
                                     return reject(new Error('Ошибка декодирования потока Kodik'));
                                 }
                                 if (streamUrl.indexOf('//') === 0) {
-                                    streamUrl = 'http:' + streamUrl;
+                                    streamUrl = (window.location.protocol === 'https:' ? 'https:' : 'http:') + streamUrl;
                                 }
                                 resolve({
                                     hls: streamUrl,
@@ -612,57 +692,50 @@
                                 });
                             },
                             error: function (xhr, st, err) {
+                                if (!useProxy && xhr && xhr.status === 0 && !CorsProxy.isPublicDefault()) {
+                                    return sendFtor(true);
+                                }
                                 reject(new Error(err || 'Ошибка получения потока Kodik'));
                             }
                         });
-                    },
-                    error: function (xhr, st, err) {
-                        reject(new Error(err || 'Ошибка загрузки плеера Kodik'));
                     }
+
+                    sendFtor(Boolean(CorsProxy.custom()));
                 });
             });
         },
 
         resolveCollaps: function (embedUrl, episodeNum, seasonNum) {
-            return new Promise(function (resolve, reject) {
-                $.ajax({
-                    url: embedUrl,
-                    type: 'GET',
-                    headers: { 'Accept': 'text/html' },
-                    timeout: 12000,
-                    success: function (html) {
-                        // 1. Try finding JSON playlist inside makePlayer({ ... playlist: { seasons: [...] } })
-                        var plMatch = /playlist\s*:\s*\{[\s\S]*?seasons\s*:\s*(\[[\s\S]*?\])\s*[\},]/m.exec(html);
-                        if (plMatch && plMatch[1]) {
-                            try {
-                                var seasons = JSON.parse(plMatch[1]);
-                                for (var s = 0; s < seasons.length; s++) {
-                                    var season = seasons[s];
-                                    if (seasonNum && String(season.season) !== String(seasonNum)) continue;
-                                    for (var e = 0; e < season.episodes.length; e++) {
-                                        var ep = season.episodes[e];
-                                        if (!episodeNum || String(ep.episode) === String(episodeNum)) {
-                                            if (ep.hls) return resolve({ hls: ep.hls.replace(/\\\//g, '/'), title: ep.title });
-                                        }
+            return this._ajaxHtml(embedUrl, Boolean(CorsProxy.custom())).then(function (html) {
+                return new Promise(function (resolve, reject) {
+                    // 1. Try finding JSON playlist inside makePlayer({ ... playlist: { seasons: [...] } })
+                    var plMatch = /playlist\s*:\s*\{[\s\S]*?seasons\s*:\s*(\[[\s\S]*?\])\s*[\},]/m.exec(html);
+                    if (plMatch && plMatch[1]) {
+                        try {
+                            var seasons = JSON.parse(plMatch[1]);
+                            for (var s = 0; s < seasons.length; s++) {
+                                var season = seasons[s];
+                                if (seasonNum && String(season.season) !== String(seasonNum)) continue;
+                                for (var e = 0; e < season.episodes.length; e++) {
+                                    var ep = season.episodes[e];
+                                    if (!episodeNum || String(ep.episode) === String(episodeNum)) {
+                                        if (ep.hls) return resolve({ hls: ep.hls.replace(/\\\//g, '/'), title: ep.title });
                                     }
                                 }
-                                if (seasons.length && seasons[0].episodes && seasons[0].episodes[0] && seasons[0].episodes[0].hls) {
-                                    return resolve({ hls: seasons[0].episodes[0].hls.replace(/\\\//g, '/') });
-                                }
-                            } catch (e) {}
-                        }
-
-                        // 2. Direct regex match for master.m3u8
-                        var m3u8Match = /(?:hls\s*:\s*|["']hls["']\s*:\s*)["']([^"']+\.m3u8[^"']*)["']/.exec(html);
-                        if (m3u8Match && m3u8Match[1]) {
-                            return resolve({ hls: m3u8Match[1].replace(/\\\//g, '/') });
-                        }
-
-                        reject(new Error('HLS поток не найден в ответе Collaps'));
-                    },
-                    error: function (xhr, st, err) {
-                        reject(new Error(err || 'Ошибка загрузки плеера Collaps'));
+                            }
+                            if (seasons.length && seasons[0].episodes && seasons[0].episodes[0] && seasons[0].episodes[0].hls) {
+                                return resolve({ hls: seasons[0].episodes[0].hls.replace(/\\\//g, '/') });
+                            }
+                        } catch (e) {}
                     }
+
+                    // 2. Direct regex match for master.m3u8
+                    var m3u8Match = /(?:hls\s*:\s*|["']hls["']\s*:\s*)["']([^"']+\.m3u8[^"']*)["']/.exec(html);
+                    if (m3u8Match && m3u8Match[1]) {
+                        return resolve({ hls: m3u8Match[1].replace(/\\\//g, '/') });
+                    }
+
+                    reject(new Error('HLS поток не найден в ответе Collaps'));
                 });
             });
         }
@@ -725,11 +798,12 @@
 
         playHls: function (url, title) {
             var _this = this;
+            var isHttpsPage = window.location.protocol === 'https:';
 
-            // Normalize URL to bypass WebKit certificate and file-protocol issues
+            // Normalize protocol safely without breaking HTTPS web pages via Mixed Content
             if (url.indexOf('//') === 0) {
-                url = 'http:' + url;
-            } else if (url.indexOf('https://') === 0 && (url.indexOf('solodcdn.com') >= 0 || url.indexOf('kodik-cdn.com') >= 0)) {
+                url = (isHttpsPage ? 'https:' : 'http:') + url;
+            } else if (!isHttpsPage && url.indexOf('https://') === 0 && (url.indexOf('solodcdn.com') >= 0 || url.indexOf('kodik-cdn.com') >= 0)) {
                 url = url.replace('https://', 'http://');
             }
 
@@ -921,6 +995,7 @@
         var catalogBuilt = false;
         var searchBuilt = false;
         var bookmarksBuilt = false;
+        var bookmarksAuthState = null;
 
         function getActivePane() {
             if (currentTab === 'catalog') return paneCatalog;
@@ -995,7 +1070,8 @@
                 }
             } else if (tabName === 'bookmarks') {
                 paneBookmarks.show();
-                if (!bookmarksBuilt) {
+                if (!bookmarksBuilt || bookmarksAuthState !== Auth.isLogged()) {
+                    bookmarksBuilt = false;
                     renderBookmarks(isInitial);
                 } else {
                     if (isInitial) self.start();
@@ -1279,7 +1355,8 @@
 
         // --- BOOKMARKS TAB (ORIGINAL LAMPA REGISTER STYLE & PROPER HISTORY/DELETION) ---
         function renderBookmarks(isInitial) {
-            if (!Auth.isLogged()) {
+            bookmarksAuthState = Auth.isLogged();
+            if (!bookmarksAuthState) {
                 var notice = $(
                     '<div class="adrama-auth-notice">' +
                         '<div class="adrama-auth-notice__icon">' + ICONS.bookmarks + '</div>' +
@@ -2486,29 +2563,88 @@
         }, function (email) {
             if (!email || !email.trim()) return;
 
-            Lampa.Input.edit({
-                title: 'ADrama: Пароль',
-                value: '',
-                free: true,
-                nosave: true,
-                password: true
-            }, function (pass) {
-                if (!pass || !pass.trim()) return;
+            setTimeout(function () {
+                Lampa.Input.edit({
+                    title: 'ADrama: Пароль',
+                    value: '',
+                    free: true,
+                    nosave: true,
+                    password: true
+                }, function (pass) {
+                    if (!pass || !pass.trim()) return;
 
-                Lampa.Noty.show('Авторизация в ADrama...');
-                Api.signin(email.trim(), pass.trim()).then(function (res) {
-                    if (res && res.access_token) {
-                        Auth.save(res.access_token, res.profile || res.user || { name: email.trim() }, res.refresh_token, email.trim(), pass.trim());
-                        Lampa.Noty.show('Успешный вход в ADrama!');
-                        if (onSuccess) onSuccess();
-                    } else {
-                        Lampa.Noty.show('Не удалось получить токен авторизации');
-                    }
-                }).catch(function (err) {
-                    Lampa.Noty.show('Ошибка входа: ' + err.message);
+                    Lampa.Noty.show('Авторизация в ADrama...');
+                    Api.signin(email.trim(), pass.trim()).then(function (res) {
+                        if (res && res.access_token) {
+                            Auth.save(res.access_token, res.profile || res.user || { name: email.trim() }, res.refresh_token, email.trim(), pass.trim());
+                            Lampa.Noty.show('Успешный вход в ADrama!');
+                            if (onSuccess) onSuccess();
+                        } else {
+                            Lampa.Noty.show('Не удалось получить токен авторизации');
+                        }
+                    }).catch(function (err) {
+                        Lampa.Noty.show('Ошибка входа: ' + err.message);
+                    });
                 });
-            });
+            }, 150);
         });
+    }
+
+    function getAccountDescription() {
+        if (!Auth.isLogged()) return 'Вы не авторизованы';
+        var u = Auth.user();
+        var creds = Auth.credentials();
+        var label = (u && (u.name || u.login || u.email)) || (creds && creds.email) || 'Пользователь';
+        return 'Вы вошли как: ' + label;
+    }
+
+    function getLoginActionTitle() {
+        return Auth.isLogged() ? 'Сменить аккаунт / Выйти' : 'Войти в аккаунт';
+    }
+
+    function getProxyDescription() {
+        var custom = CorsProxy.custom();
+        if (custom) return 'Активен: ' + custom;
+        return 'По умолчанию: cors.bwa.workers.dev (каталог/поиск). Для входа в веб-версии укажите свой прокси.';
+    }
+
+    function ensureDescr(item, text) {
+        if (!item || !item.length) return;
+        var descr = item.find('.settings-param__descr');
+        if (!descr.length) {
+            descr = $('<div class="settings-param__descr"></div>');
+            item.append(descr);
+        }
+        descr.text(text);
+    }
+
+    var settingsRefs = {
+        accountInfo: null,
+        loginAction: null,
+        corsProxy: null
+    };
+
+    function refreshSettingsItems() {
+        if (settingsRefs.accountInfo) {
+            ensureDescr(settingsRefs.accountInfo, getAccountDescription());
+        }
+        if (settingsRefs.loginAction) {
+            settingsRefs.loginAction.find('.settings-param__name').text(getLoginActionTitle());
+        }
+        if (settingsRefs.corsProxy) {
+            ensureDescr(settingsRefs.corsProxy, getProxyDescription());
+        }
+    }
+
+    function toggleSettingsPanel() {
+        if (window.Lampa && Lampa.Controller) {
+            var active = Lampa.Controller.enabled();
+            if ($('.settings-param[data-name="adrama_login_action"]').length || (active && active.name === 'settings_component')) {
+                Lampa.Controller.toggle('settings_component');
+            } else {
+                Lampa.Controller.toggle('settings');
+            }
+        }
     }
 
     // --- 11. INITIALIZATION & HOOKS ---
@@ -2551,7 +2687,12 @@
                 },
                 field: {
                     name: 'Учетная запись adrama.tv',
-                    description: Auth.isLogged() ? ('Вы вошли как: ' + ((Auth.user() && (Auth.user().name || Auth.user().login || Auth.user().email)) || (Auth.credentials() && Auth.credentials().email) || 'Пользователь')) : 'Вы не авторизованы'
+                    description: getAccountDescription()
+                },
+                onRender: function (item) {
+                    item.attr('data-name', 'adrama_account_info');
+                    settingsRefs.accountInfo = item;
+                    ensureDescr(item, getAccountDescription());
                 }
             });
 
@@ -2562,32 +2703,89 @@
                     type: 'button'
                 },
                 field: {
-                    name: Auth.isLogged() ? 'Сменить аккаунт / Выйти' : 'Войти в аккаунт'
+                    name: getLoginActionTitle()
                 },
                 onRender: function (item) {
+                    settingsRefs.loginAction = item;
+                    item.find('.settings-param__name').text(getLoginActionTitle());
+
                     item.on('hover:enter', function () {
                         if (Auth.isLogged()) {
                             Lampa.Select.show({
                                 title: 'Управление аккаунтом ADrama',
                                 items: [
                                     { title: 'Синхронизировать данные сейчас', action: 'sync' },
+                                    { title: 'Сменить аккаунт', action: 'switch' },
                                     { title: 'Выйти из аккаунта', action: 'logout' }
                                 ],
                                 onSelect: function (a) {
-                                    Lampa.Controller.toggle('settings');
+                                    toggleSettingsPanel();
                                     if (a.action === 'logout') {
                                         Auth.clear();
+                                        refreshSettingsItems();
                                         Lampa.Noty.show('Вы вышли из аккаунта ADrama');
+                                    } else if (a.action === 'switch') {
+                                        promptLogin(function () {
+                                            refreshSettingsItems();
+                                            toggleSettingsPanel();
+                                        });
                                     } else if (a.action === 'sync') {
-                                        Lampa.Noty.show('Синхронизация завершена');
+                                        Lampa.Noty.show('Синхронизация с adrama.tv...');
+                                        Api.profile().then(function (res) {
+                                            var profileData = (res && res.data) ? res.data : res;
+                                            if (profileData) Auth.save(Auth.token(), profileData);
+                                            refreshSettingsItems();
+                                            Lampa.Noty.show('Профиль ADrama синхронизирован');
+                                        }).catch(function (err) {
+                                            Lampa.Noty.show('Ошибка синхронизации: ' + err.message);
+                                        });
                                     }
+                                },
+                                onBack: function () {
+                                    toggleSettingsPanel();
                                 }
                             });
                         } else {
                             promptLogin(function () {
-                                Lampa.Controller.toggle('settings');
+                                refreshSettingsItems();
+                                toggleSettingsPanel();
                             });
                         }
+                    });
+                }
+            });
+
+            Lampa.SettingsApi.addParam({
+                component: 'adrama_settings',
+                param: {
+                    name: 'adrama_cors_proxy',
+                    type: 'button'
+                },
+                field: {
+                    name: 'CORS-прокси (для веб-версии)',
+                    description: getProxyDescription()
+                },
+                onRender: function (item) {
+                    settingsRefs.corsProxy = item;
+                    ensureDescr(item, getProxyDescription());
+
+                    item.on('hover:enter', function () {
+                        Lampa.Input.edit({
+                            title: 'URL CORS-прокси (пусто = авто)',
+                            value: CorsProxy.custom(),
+                            free: true,
+                            nosave: true
+                        }, function (val) {
+                            var clean = String(val || '').trim();
+                            if (clean && clean.indexOf('http://') !== 0 && clean.indexOf('https://') !== 0) {
+                                clean = 'https://' + clean;
+                            }
+                            Lampa.Storage.set(STORAGE_PROXY, clean);
+                            Api._useCorsProxy = false;
+                            refreshSettingsItems();
+                            toggleSettingsPanel();
+                            Lampa.Noty.show(clean ? ('CORS-прокси сохранен: ' + clean) : 'Используется авто CORS-прокси');
+                        });
                     });
                 }
             });
